@@ -63,8 +63,8 @@ echo "DEEPSEEK_API_KEY=your_key_here" > .env
 python3 hw5.py --desk public_desk
 ```
 
-The starter runs as it is, without learning anything. It prints the score of
-`INITIAL_INSTRUCTIONS` on `test.json` and writes:
+The command learns the public desk's conventions, prints the final score on
+`test.json`, and writes:
 
 - `best_instructions.txt`: the instructions your loop kept,
 - `history.csv`: one row per round of your loop,
@@ -108,4 +108,71 @@ questions and the desks' answers were written for this course.
 
 ## Homework 5 solution
 
-(Write your report here: see the handout.)
+```mermaid
+flowchart TD
+    A["Score initial instructions on check"] --> B["Get errors for current prompt"]
+    B --> C["Sample errors across question stems"]
+    C --> D["Infer and rewrite desk conventions"]
+    D --> E["Score candidate on check"]
+    E --> F{"Higher check accuracy?"}
+    F -- Yes --> G["Keep candidate"]
+    F -- No --> H["Keep current instructions"]
+    G --> I{"Stop condition met?"}
+    H --> I
+    I -- No --> B
+    I -- Yes --> J["Score best instructions on test"]
+```
+
+After scoring the initial instructions on the check set, the loop evaluates the current prompt on the learn set. The optimizer sees up to 18 errors sampled across question stems, with deterministic reshuffling each round. It uses the labeled examples to reconstruct the desk's calculations and proposes general formulas, retaining existing rules where the errors supply insufficient evidence. The analyst makes one model call per question and evaluates the returned expression with the supplied calculator. It accepts a finite numeric answer as a fallback. A candidate is accepted only when it improves check accuracy. The learn set is scored again only when the accepted prompt changes. The loop stops after at most five rounds, upon reaching full check accuracy, when there are no learn errors, or when the estimated time for a round or a pending check pass reaches the 20-minute improvement budget.
+
+### Public-desk results
+
+The Colab run with the submitted code kept both candidate prompts. Check
+accuracy rose from 67.0% in round 1 to 100.0% in round 2. The loop stopped at
+full check accuracy. The final prompt answered all 100 public test questions
+correctly. See [history.csv](history.csv) and [results.csv](results.csv).
+
+![Public-desk check accuracy by round](check_scores.svg)
+
+### Learned desk conventions
+
+The first candidate learned to express ordinary change as a signed percentage
+and to compound growth over multiple years. The second made the directional
+amount rule explicit and added a percentage-point rule for changes in shares.
+The complete final prompt is in [best_instructions.txt](best_instructions.txt).
+
+| Question wording | Learned calculation |
+| --- | --- |
+| Change in a line item | Divide the signed change by the starting value and multiply by 100. |
+| Growth over multiple years | Raise the end-to-start ratio to the reciprocal of the elapsed years, subtract one, and multiply by 100. |
+| Change in one item's share of another | Compute each year's percentage share from the requested rows, then subtract the starting share from the ending share. |
+| By how much did an item decrease? | Subtract the ending amount from the starting amount and keep the table units. |
+
+On T076, inventories fell from 1,857 to 1,836. The saved prediction was
+−1.130856%, consistent with dividing the decline by 1,857. On T005, the
+prediction for two-year growth in operating activities was 27.064365% per year.
+On T003, the model gave the decrease in interest income as 89 in the table's
+units. The prompt keeps full precision through arithmetic. Its annualization
+rule still leaves a zero starting value or a negative end-to-start ratio with
+a fractional exponent to the analyst's judgment when the formula is undefined.
+
+### Remaining error analysis
+
+The submitted Colab run produced zero incorrect test answers. T035 illustrates
+a plausible error using an actual test question. Purchased electricity as a
+share of emissions was `109715.64 / 113501.50` in 2019 and
+`100277.43 / 102831.74` in 2018. The model returned −0.851545 percentage
+points, which matches the expected −0.8515. Dividing the difference by the
+starting share would give approximately −0.8732%, which falls outside the
+grading tolerance. The final prompt's separate rule for a change in shares
+addresses this distinction.
+
+### Task 3 reflection
+
+When I work with an AI analyst, I would keep ownership of three decisions: what counts as correct, what evidence is enough to revise a rule, and when a result is ready to use. In this assignment, asking another model to write a better prompt is easy. The harder part is deciding whether a proposed rule actually explains the labeled numbers. I would reconstruct a few answers from the original table before trusting the rule.
+
+I would give the model enough room to propose interpretations and require a result that I can inspect. A percentage and a currency amount can both be plausible answers to a question about a change. When an analyst shows the source values and the expression, I can see exactly where that interpretation enters the calculation. I would use a calculator for the arithmetic and reserve my attention for the choice of denominator, time period, and units.
+
+I would also decide how to evaluate changes before seeing the outcomes. A rewrite that fixes the examples shown to the optimizer may introduce errors elsewhere. A separate check set gives me a reason to accept or reject the revision, and a final test set gives me a fresh measure of the result. Even then, I would read some individual errors. If an error traces back to the source data or an ambiguous question, a higher average score does not resolve it.
+
+Building this agent gives me a habit I can use in research work: whenever I delegate a calculation or interpretation, I should be able to reconstruct how it was produced and explain why I would rely on it. That gives me more time to challenge assumptions while keeping the final judgment my own.

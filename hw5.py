@@ -37,6 +37,8 @@ import random
 import re
 import threading
 import time
+from collections import deque
+from math import isfinite
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -46,59 +48,161 @@ MAX_ROUNDS = 5      # improve() may rewrite the instructions at most this often
 MAX_CALLS = 1500    # model calls improve() may make (about US$0.40)
 WORKERS = 16        # questions answered at the same time
 
-# The analyst's first instructions. You may change them, but remember: we
-# grade on another desk, so do not write this desk's house style here.
-INITIAL_INSTRUCTIONS = (
-    "You are an analyst at an equity research desk. You answer questions "
-    "about a company's annual report. Use the table and the text."
-)
+INITIAL_INSTRUCTIONS = """You are the equity-research desk's analyst. Use the
+annual-report table and notes to retrieve the exact values, rows and years
+requested. Use the desk conventions in these instructions whenever present.
+When a convention is unspecified, choose a reasonable interpretation of the
+question. Give amounts in the table's units. Express a percentage as a number
+such as 12.5 for 12.5%. Preserve numerical precision and respect negative
+values. Keep table facts separate from desk conventions."""
 
-# The reply format is added after the instructions on every call.
-ANSWER_FORMAT = """
-Reply with JSON only: {"answer": <a number>}
-Give amounts in the units of the table (no $ or commas) and percentages as a
-number (12.5 means 12.5%). Do not round to fewer than 4 decimals."""
+
+def _read_model_json(text: str, *fields: str) -> dict:
+    """Find a JSON object with an expected field in a model reply."""
+    decoder = json.JSONDecoder()
+    position = 0
+    while (start := text.find("{", position)) >= 0:
+        try:
+            value, position = decoder.raw_decode(text, start)
+        except (ValueError, RecursionError):
+            position = start + 1
+            continue
+        if any(field in value for field in fields):
+            return value
+    return {}
 
 
 def answer(llm: Any, instructions: str, item: dict) -> float | None:
-    """Answer ONE question with the given instructions; return a number.
+    """Extract the arithmetic expression in one model call and evaluate it."""
+    system = instructions + """
 
-    ``item`` has "id", "report" (the table and the text) and "question".
-    This simple version makes one call. You may change it, e.g. ask for a
-    formula and compute it with calc(formula), the provided calculator.
+    Reply with a JSON object with key "formula". Its value must be a string
+    containing an arithmetic expression built solely from numeric literals,
+    parentheses, and +, -, *, /, **. Substitute the source values directly.
+    Omit currency signs, thousands separators, percent signs and variable names.
+    Include any required scale conversion in the expression. Do not round
+    intermediate values or the answer. If you cannot construct an expression,
+    provide a JSON object with the numeric key "answer" instead.
     """
-    reply = ask(llm, instructions + "\n" + ANSWER_FORMAT,
-                item["report"] + "\n\nQUESTION: " + item["question"])
-    return to_float(parse_json(reply).get("answer"))
+    question = (
+        f"Annual report excerpt:\n{item['report']}\n\n"
+        f"Question: {item['question']}"
+    )
+    data = _read_model_json(ask(llm, system, question), "formula", "answer")
+    formula = data.get("formula")
+    if isinstance(formula, str) and formula.strip():
+        value = calc(formula.replace("^", "**"))
+        if value is not None and isfinite(value):
+            return value
+    try:
+        value = to_float(data.get("answer"))
+    except OverflowError:
+        return None
+    return value if value is not None and isfinite(value) else None
+
+
+def _sample_mistakes(rows, limit=18):
+    """Sample across question stems so common errors cannot crowd out others."""
+    groups: dict[str, deque] = {}
+    for row in rows:
+        if row["correct"]:
+            continue
+        words = row["question"].lower().split()
+        # "How did X as a share of Y change?" starts with the variable X.
+        stem = " ".join(words[:2] if words[:2] == ["how", "did"] else words[:4])
+        groups.setdefault(stem, deque()).append(row)
+
+    mistakes = []
+    while groups and len(mistakes) < limit:
+        for stem in tuple(groups):
+            mistakes.append(groups[stem].popleft())
+            if not groups[stem]:
+                del groups[stem]
+            if len(mistakes) == limit:
+                break
+    return mistakes
 
 
 def improve(llm: Any, llm_creative: Any, learn: list[dict], check: list[dict],
             max_rounds: int = MAX_ROUNDS) -> tuple[str, list[dict]]:
-    """Your self-improving loop. Return (best instructions, history).
+    """Fit desk conventions from labeled training errors and validate rewrites."""
+    started = time.monotonic()
+    improvement_deadline = started + 20 * 60
+    best = INITIAL_INSTRUCTIONS
+    best_check, _ = score(llm, best, check)
+    print(f"Initial check accuracy: {best_check:.1f}%", flush=True)
+    check_seconds = time.monotonic() - started
+    learn_seconds = check_seconds * len(learn) / max(1, len(check))
+    learned_rows = None
+    history = []
+    for round_number in range(1, min(MAX_ROUNDS, max_rounds) + 1):
+        # Leave time for the final evaluation performed by the supplied runner.
+        estimated_round = check_seconds
+        if learned_rows is None:
+            estimated_round += learn_seconds
+        if best_check >= 100 or time.monotonic() + estimated_round >= improvement_deadline:
+            break
 
-    ``learn`` and ``check`` are lists of answered questions: each item has
-    "id", "report", "question" and "answer" (the desk's correct number).
+        if learned_rows is None:
+            learn_started = time.monotonic()
+            _, learned_rows = score(llm, best, learn)
+            learn_seconds = time.monotonic() - learn_started
 
-    Useful helpers (provided below):
-        score(llm, instructions, items)  -> (accuracy %, rows), one row per
-            question: "id", "question", "report", "model_answer",
-            "correct_answer", "correct" (1 or 0)
-        mistake_text(row)  -> one wrong row as text for the optimizer
-        ask(llm, system, user)  -> the model's reply as text
+        # Change the examples after an unsuccessful rewrite while preserving
+        # representative wording across different kinds of questions.
+        ordered_rows = learned_rows[:]
+        random.Random(round_number).shuffle(ordered_rows)
+        mistakes = _sample_mistakes(ordered_rows)
+        if not mistakes:
+            break
 
-    Suggested steps (Tutorial 11, Part 3):
-        1. score INITIAL_INSTRUCTIONS on learn and on check
-        2. show some mistakes to llm_creative (your optimizer prompt) and
-           ask for better instructions
-        3. score the new instructions on check; keep them only if better
-        4. repeat up to max_rounds times
+        examples = "\n\n".join(mistake_text(row) for row in mistakes)
+        revision = ask(
+            llm_creative,
+            """Infer an equity-research desk's conventions from labeled errors.
+            Return JSON with one string field called instructions containing a
+            complete replacement analyst prompt. For each pattern, reproduce the
+            desk's number using the table values before choosing a rule. Check
+            competing interpretations of the units, denominator, scale, sign,
+            direction and period. Check that the same rule explains multiple
+            relevant examples when available. Treat extraction or arithmetic
+            slips separately from conventions. Preserve existing rules unless
+            the evidence warrants a change. Express percentages in the required
+            numeric scale. Distinguish change in a share from the change of the
+            underlying line items. State unambiguous general formulas
+            and leave unsupported conventions unchanged. Never include company
+            names, question IDs, particular answers, or early rounding rules.""",
+            f"Current instructions:\n{best}\n\nTraining errors:\n{examples}",
+        )
+        candidate = _read_model_json(revision, "instructions").get("instructions")
+        if not isinstance(candidate, str) or not candidate.strip():
+            continue
+        candidate = candidate.strip()
+        if candidate == best:
+            continue
 
-    history: one dictionary per round, e.g.
-        {"round": 1, "check_score": 71.0, "kept": True, "instructions": "..."}
-    """
-    ### YOUR CODE HERE
-    history: list[dict] = []
-    return INITIAL_INSTRUCTIONS, history
+        check_started = time.monotonic()
+        if check_started + check_seconds >= improvement_deadline:
+            break
+        candidate_score, _ = score(llm, candidate, check)
+        check_seconds = time.monotonic() - check_started
+        kept = candidate_score > best_check
+        history.append(
+            {
+                "round": round_number,
+                "check_score": candidate_score,
+                "kept": kept,
+                "instructions": candidate,
+            }
+        )
+        print(f"Round {round_number}: check {candidate_score:.1f}%"
+              f" ({'kept' if kept else 'rejected'})", flush=True)
+        if kept:
+            best = candidate
+            best_check = candidate_score
+            learned_rows = None
+
+    return best, history
 
 
 # Everything below is provided. No edits are needed.
